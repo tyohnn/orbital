@@ -22,7 +22,7 @@ export default async function KeysPage({ params }: { params: Promise<{ factory: 
     }
     const manage = canManageKeys(mine.role);
     return (
-        <Shell email={account.email} memberships={memberships} current={factory}>
+        <Shell email={account.email} memberships={memberships} current={factory} page="keys">
             <h1 className="text-xl font-semibold">API 키</h1>
             <p className="mt-1 text-sm text-neutral-500">팩토리 서버가 Orbital 을 부를 때 쓰는 키예요. 키의 값은 만들 때 한 번만 보여요.</p>
             {manage && <NewKeyForm factoryId={factory} />}
