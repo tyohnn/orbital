@@ -1,7 +1,8 @@
 // 실제 관리 서버(orbitald)를 7699 에 띄운다. 대시보드는 운영자 키로 이 서버에 조직을 만든다.
-// 대시보드의 기록(로컬 Supabase 의 `dashboard` 스키마)은 매번 비운다. 관리 서버의 기록은 매번 새 폴더다.
+// 대시보드의 기록(로컬 Supabase 의 `dashboard` 스키마)은 매번 비운다. 관리 서버의 기록은 매번 새 control database(`ORBITAL_CONTROL_DB`)이고 끝나면 걷는다.
 
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -12,6 +13,7 @@ export default async function globalSetup(): Promise<() => Promise<void>>
 {
     const root = resolve(import.meta.dirname, "../../..");
     const home = mkdtempSync(join(tmpdir(), "orbital-dashboard-e2e-"));
+    const control = `ctl_e2e_${randomBytes(6).toString("hex")}`;
     const server = spawn(join(process.env.CARGO_TARGET_DIR ?? join(root, "target"), "debug", "orbitald"), [], {
         stdio: "inherit",
         env: {
@@ -19,6 +21,7 @@ export default async function globalSetup(): Promise<() => Promise<void>>
             PATH: process.env.PATH ?? "",
             ORBITAL_HOME: home,
             ORBITAL_PG: process.env.ORBITAL_PG ?? "",
+            ORBITAL_CONTROL_DB: control,
             ORBITAL_ADMIN_KEY: "admin_key_for_dashboard_e2e_0123456789ab",
             ORBITAL_LISTEN: "127.0.0.1:7699",
         },
@@ -42,5 +45,9 @@ export default async function globalSetup(): Promise<() => Promise<void>>
     return async () =>
     {
         server.kill();
+        const admin = new pg.Client({ connectionString: process.env.ORBITAL_PG });
+        await admin.connect();
+        await admin.query(`drop database if exists "${control}" with (force)`);
+        await admin.end();
     };
 }

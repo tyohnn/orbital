@@ -15,10 +15,13 @@ import { after, before, test } from "node:test";
 
 import { OrbitalError, createOrbital } from "../src/server.ts";
 import type { Orbital } from "../src/server.ts";
+import { controlDatabase, dropControlDatabase } from "./control.ts";
 
 const root = resolve(import.meta.dirname, "../../..");
 const bin = (name: string): string => join(process.env.CARGO_TARGET_DIR ?? join(root, "target"), "debug", name);
 const pg = process.env.ORBITAL_PG;
+/** 이 테스트의 `orbitald` 가 기록을 두는 control database. */
+const control = controlDatabase();
 const skip = pg === undefined ? "ORBITAL_PG 가 없어 건너뜁니다. scripts/pg-local.sh 로 띄워 주세요" : false;
 
 const FACTORY = "sk_test_factory";
@@ -50,6 +53,7 @@ before(async () =>
             PATH: process.env.PATH ?? "",
             ORBITAL_HOME: join(scratch, "home"),
             ORBITAL_PG: pg,
+            ORBITAL_CONTROL_DB: control,
             ORBITAL_SERVICE_KEYS: `factory=${FACTORY}`,
             ORBITAL_LISTEN: listen,
         },
@@ -60,6 +64,10 @@ before(async () =>
 after(() =>
 {
     server?.kill();
+    if (pg !== undefined)
+    {
+        dropControlDatabase(pg, control);
+    }
     if (scratch !== "")
     {
         rmSync(scratch, { recursive: true, force: true });
@@ -92,4 +100,11 @@ test("훈련이 돈 적 없는 레이어는 낡았다고 답한다", { skip }, a
     );
     assert.ok(refused instanceof OrbitalError);
     assert.equal(refused.status, 404);
+    // 무르는 길도 같다
+    const undone: unknown = await orbital.instances.undoRestore("i0000000000").then(
+        () => undefined,
+        (error: unknown) => error,
+    );
+    assert.ok(undone instanceof OrbitalError);
+    assert.equal(undone.status, 404);
 });

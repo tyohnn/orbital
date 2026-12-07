@@ -1,8 +1,8 @@
-//! `orbital`: 에이전트가 sandbox 에서 쓰는 CLI.
+//! `orbital`: 선언 파일을 검사하는 CLI. 팩토리의 개발자가 스캐폴드를 만들 때 쓴다.
 //!
-//! 명령은 두 갈래다. 서버에 닿지 않는 명령(`check` · `plan` · `diff`)은 선언(`orbital.toml`)과 권한 표(`db/access.toml`)를
-//! 올리기 전에 검사하고, 세워질 역할과 권한을 미리 보고, 권한의 변화를 승인 카드에 설 문장으로 본다. 판정은 모두 `orbital-core` 가 한다.
-//! 레이어에 닿는 명령(`clone` · `push` · `preview` …)은 `remote` 모듈에 있고 토큰으로 부른다.
+//! 명령은 모두 레이어에 닿지 않는다. 선언(`orbital.toml`)과 권한 표(`db/access.toml`)를 검사하고(`check`), 세워질 역할과 권한을
+//! 미리 보고(`plan`), 권한의 변화를 승인 카드에 설 문장으로 본다(`diff`). 판정은 모두 `orbital-core` 가 한다.
+//! 레이어를 부르는 명령은 없다. 에이전트는 레이어를 직접 부르지 않고 팩토리의 도구와 git 만 쓴다.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -15,31 +15,20 @@ use orbital_core::manifest::{Manifest, ValidManifest};
 use orbital_core::name::{InstanceId, TableRef};
 use orbital_core::plan::{Names, grants, logins, provision};
 
-mod remote;
-
 const USAGE: &str = "\
 orbital check [폴더]                         선언과 권한 표를 검사한다
 orbital plan [폴더] --instance <식별자>      세워질 역할과 권한을 SQL 로 본다
 orbital diff <앞의 access.toml> [폴더]       권한의 변화를 문장으로 본다
 orbital --version
-
-레이어에 닿는 명령(ORBITAL_URL · ORBITAL_INSTANCE · ORBITAL_TOKEN 이 있어야 한다):
-orbital clone <폴더>                         코드를 이력째 받는다
-orbital pull                                 레이어의 최신 commit 을 받아 합친다
-orbital push                                 commit 을 올린다
-orbital preview                              올린 commit 을 빌드해 프리뷰를 세운다
-orbital identity <사용자>                    프리뷰의 씨앗 사용자로 들어가 요청에 붙일 Cookie 값을 받는다
-orbital rehearse <release>                   운영 사본에 마이그레이션을 리허설한다
-orbital request-promotion <release>          승격을 요청한다. 승인은 사람이 한다
 ";
 
 /// 명령 하나의 결과. 글과 종료 코드다.
-pub(crate) struct Outcome {
-    pub(crate) text: String,
-    pub(crate) ok: bool,
+struct Outcome {
+    text: String,
+    ok: bool,
 }
 
-pub(crate) fn fail(text: impl Into<String>) -> Outcome {
+fn fail(text: impl Into<String>) -> Outcome {
     Outcome {
         text: text.into(),
         ok: false,
@@ -213,13 +202,6 @@ fn run(args: &[String]) -> Outcome {
                 fail("앞의 권한 표 파일을 적어 주세요: orbital diff <앞의 access.toml> [폴더]\n")
             }
         },
-        Some(
-            command @ ("clone" | "pull" | "push" | "preview" | "identity" | "rehearse"
-            | "request-promotion"),
-        ) => match remote::Remote::from_env() {
-            Ok(remote) => remote.run(command, args.get(1).map(String::as_str)),
-            Err(text) => fail(text),
-        },
         _ => fail(USAGE),
     }
 }
@@ -248,8 +230,24 @@ mod tests {
         list.iter().map(|arg| (*arg).to_owned()).collect()
     }
 
-    /// 본보기를 고쳐 쓴 임시 폴더.
-    fn altered(name: &str, edit: impl Fn(&str, &str) -> (String, String)) -> PathBuf {
+    /// 본보기를 고쳐 쓴 임시 폴더. 테스트가 끝나면(사라지면) 걷는다.
+    struct Altered(PathBuf);
+
+    impl std::ops::Deref for Altered {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Altered {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn altered(name: &str, edit: impl Fn(&str, &str) -> (String, String)) -> Altered {
         let source = PathBuf::from(example("hr-nest-vite"));
         let folder =
             std::env::temp_dir().join(format!("orbital-cli-{}-{name}", std::process::id()));
@@ -259,7 +257,18 @@ mod tests {
         let (manifest, access) = edit(&manifest, &access);
         fs::write(folder.join("orbital.toml"), manifest).unwrap();
         fs::write(folder.join("db/access.toml"), access).unwrap();
-        folder
+        Altered(folder)
+    }
+
+    #[test]
+    fn 본보기를_고쳐_쓴_임시_폴더는_테스트가_끝나면_걷는다() {
+        let folder = altered("cleanup", |manifest, access| {
+            (manifest.to_owned(), access.to_owned())
+        });
+        let path = folder.to_path_buf();
+        assert!(path.join("orbital.toml").is_file());
+        drop(folder);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -299,7 +308,7 @@ mod tests {
         let folder = altered("bad-access", |manifest, access| {
             (
                 manifest.to_owned(),
-                access.replace("manager = \"none\"\n", ""),
+                access.replace("manager = \"read own\"", "# 팀장의 줄을 뺐다"),
             )
         });
         let outcome = run(&args(&["check", folder.to_str().unwrap()]));
@@ -358,7 +367,7 @@ mod tests {
         let folder = altered("diff", |manifest, access| {
             (
                 manifest.to_owned(),
-                access.replace("manager = \"none\"", "manager = \"read\""),
+                access.replace("manager = \"read own\"", "manager = \"read\""),
             )
         });
         let before = format!("{}/db/access.toml", example("hr-nest-vite"));
@@ -367,7 +376,7 @@ mod tests {
         assert!(
             outcome
                 .text
-                .contains("`manager` 역할이 `payroll.payslip` 표를 읽을 수 있게 됩니다"),
+                .contains("`manager` 역할이 `payroll.payslip` 표를 자기 행만 읽다가 모든 행을 읽을 수 있게 됩니다"),
             "{}",
             outcome.text
         );
@@ -380,5 +389,23 @@ mod tests {
         let outcome = run(&args(&["deploy"]));
         assert!(!outcome.ok);
         assert!(outcome.text.contains("orbital check"));
+    }
+
+    #[test]
+    fn 레이어를_부르는_명령은_없다() {
+        for command in [
+            "clone",
+            "pull",
+            "push",
+            "preview",
+            "identity",
+            "rehearse",
+            "request-promotion",
+        ] {
+            let outcome = run(&args(&[command, "x"]));
+            assert!(!outcome.ok, "{command}");
+            assert_eq!(outcome.text, USAGE, "{command}");
+        }
+        assert!(!USAGE.contains("ORBITAL_TOKEN"));
     }
 }

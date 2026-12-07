@@ -15,6 +15,21 @@ use orbital_server::http::handle;
 use orbital_server::layer::{Layer, OUTBOX, Options};
 use serde_json::{Value, json};
 
+/// 레이어마다 다른 control database 의 이름. 같은 `home` 으로 다시 열면 같은 이름이라 다시 뜬 레이어가 같은 기록을 본다.
+fn control_of(home: &std::path::Path) -> orbital_core::name::Ident {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    home.hash(&mut hasher);
+    orbital_core::name::Ident::parse(&format!("ctl_{:016x}", hasher.finish())).unwrap()
+}
+
+/// 테스트가 세운 control database 를 걷는다.
+fn forget_control(home: &std::path::Path) {
+    if let Ok(pg_url) = std::env::var("ORBITAL_PG") {
+        let _ = orbital_server::records::drop_database(&pg_url, &control_of(home));
+    }
+}
+
 const FACTORY: &str = "sk_test_factory";
 const OTHER_FACTORY: &str = "sk_test_other";
 
@@ -40,6 +55,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        forget_control(&self.0.join("home"));
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -93,6 +109,7 @@ impl Bench {
         // 팩토리의 키 없이 운영까지 올린다. 개발용 메일함을 명시해 켠다
         let layer = Layer::open(Options {
             dev_mailbox: true,
+            control_database: control_of(&scratch.path("home")),
             ..Options::new(
                 scratch.path("home"),
                 pg_url,
@@ -1022,7 +1039,7 @@ fn 올리지_않은_commit_과_모르는_release_로는_아무것도_서지_않�
         body["details"][0]
             .as_str()
             .unwrap()
-            .contains("orbital push")
+            .contains("먼저 올려 주세요")
     );
     assert_eq!(
         bench.post(&previews, &token, json!({ "commit": "main" })).0,
@@ -1039,4 +1056,335 @@ fn 올리지_않은_commit_과_모르는_release_로는_아무것도_서지_않�
             .0,
         409
     );
+}
+
+#[test]
+fn 빌드는_인스턴스마다의_홈에서_돌고_다른_인스턴스와_캐시의_자리를_나누지_않는다() {
+    let mut bench = bench!();
+    let home = bench.scratch.path("home");
+    let mut seen = Vec::new();
+    for name in ["a", "b"] {
+        let instance = bench.instance();
+        let token = bench.token(&instance, &ALL);
+        // 빌드 명령이 받은 홈을 적게 한다
+        let work = bench.clone(&instance, &token, &format!("home-{name}"));
+        let manifest = fs::read_to_string(work.join("orbital.toml"))
+            .unwrap()
+            .replace(
+                "build = \"node --check server.js\"",
+                "build = \"node --check server.js && echo \\\"$HOME\\\" > build-home.txt\"",
+            );
+        fs::write(work.join("orbital.toml"), manifest).unwrap();
+        assert_eq!(bench.push(&instance, &token, &work, "홈을 적는다").0, 200);
+        let (status, preview) = bench.preview(&instance, &token);
+        assert_eq!(status, 200, "{preview}");
+        let release = preview["release"].as_str().unwrap();
+        let built = home.join("builds").join(&instance).join(release);
+        let build_home = fs::read_to_string(built.join("build-home.txt")).unwrap();
+        seen.push((instance, PathBuf::from(build_home.trim()), built));
+    }
+    let [(a, a_home, a_built), (b, b_home, b_built)] = <[_; 2]>::try_from(seen).unwrap();
+    assert_eq!(a_home, home.join("caches").join(&a));
+    assert_eq!(b_home, home.join("caches").join(&b));
+    // 캐시는 빌드 폴더 밖이다. 서버로 뜨는 폴더에 빌드의 캐시가 실리지 않는다
+    for (cache, built) in [(&a_home, &a_built), (&b_home, &b_built)] {
+        assert!(!cache.starts_with(built) && !built.starts_with(cache));
+    }
+    assert!(!a_home.starts_with(&b_home) && !b_home.starts_with(&a_home));
+}
+
+#[test]
+fn 인스턴스를_지우면_빌드_폴더와_빌드의_캐시와_기록도_걷는다() {
+    let mut bench = bench!();
+    let instance = bench.instance();
+    let token = bench.token(&instance, &ALL);
+    assert_eq!(bench.preview(&instance, &token).0, 200);
+    let home = bench.scratch.path("home");
+    let left = |instance: &str| -> Vec<PathBuf> {
+        ["builds", "caches", "logs"]
+            .iter()
+            .map(|place| home.join(place).join(instance))
+            .filter(|folder| folder.exists())
+            .collect()
+    };
+    assert_eq!(left(&instance).len(), 3, "프리뷰가 세 자리를 모두 만든다");
+    let (status, body) = bench.call(
+        "DELETE",
+        &format!("/v1/instances/{instance}"),
+        Some(FACTORY),
+        &[],
+    );
+    assert_eq!(status, 200, "{body}");
+    bench.instances.retain(|known| *known != instance);
+    assert_eq!(left(&instance), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn 프리뷰를_새로_세우면_프리뷰와_운영에_떠_있지_않은_release_의_빌드_폴더를_걷는다() {
+    let mut bench = bench!();
+    let instance = bench.instance();
+    let token = bench.token(&instance, &ALL);
+    let builds = bench.scratch.path("home").join("builds").join(&instance);
+    let releases = || -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&builds)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let sorted = |mut list: Vec<String>| {
+        list.sort();
+        list
+    };
+    let release = |preview: &Value| preview["release"].as_str().unwrap().to_owned();
+    let (_, first) = bench.preview(&instance, &token);
+    let work = bench.clone(&instance, &token, "prune");
+    let next = |message: &str| {
+        fs::write(work.join("note.txt"), message).unwrap();
+        assert_eq!(bench.push(&instance, &token, &work, message).0, 200);
+        let (status, preview) = bench.preview(&instance, &token);
+        assert_eq!(status, 200, "{preview}");
+        preview
+    };
+    // 운영이 없으면 떠 있는 프리뷰의 것만 남는다
+    let second = next("둘째");
+    assert_eq!(releases(), vec![release(&second)]);
+    assert_ne!(release(&first), release(&second));
+    // 운영에 오른 release 의 폴더는 운영이 쓰므로 남는다
+    assert_eq!(
+        bench
+            .post(
+                &format!("/v1/instances/{instance}/promotion-requests"),
+                &token,
+                json!({ "release": release(&second) })
+            )
+            .0,
+        200
+    );
+    assert_eq!(
+        bench.promote(&instance, &release(&second), "customer").0,
+        200
+    );
+    let third = next("셋째");
+    let fourth = next("넷째");
+    assert_eq!(releases(), sorted(vec![release(&second), release(&fourth)]));
+    assert_ne!(release(&third), release(&fourth));
+}
+
+#[test]
+fn 한_인스턴스의_빌드가_도는_동안에도_다른_요청은_빌드를_기다리지_않는다() {
+    let mut bench = bench!();
+    let slow = bench.instance();
+    let other = bench.instance();
+    let token = bench.token(&slow, &ALL);
+    // 빌드가 4초 걸리는 commit 을 올린다(npm ci 와 프레임워크의 빌드를 흉내 낸다)
+    let work = bench.clone(&slow, &token, "slow");
+    let manifest = fs::read_to_string(work.join("orbital.toml"))
+        .unwrap()
+        .replace(
+            "build = \"node --check server.js\"",
+            "build = \"sleep 4 && node --check server.js\"",
+        );
+    fs::write(work.join("orbital.toml"), manifest).unwrap();
+    assert_eq!(bench.push(&slow, &token, &work, "느린 빌드").0, 200);
+    let bench = &bench;
+    std::thread::scope(|scope| {
+        let building = scope.spawn(|| bench.preview(&slow, &token));
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        // 다른 인스턴스의 일과 레이어 전체의 일이 빌드가 끝나기를 기다리지 않는다
+        let started = std::time::Instant::now();
+        let other_token = bench.token(&other, &ALL);
+        let (status, _) = bench.call(
+            "GET",
+            &format!("/v1/instances/{other}/secrets"),
+            Some(&other_token),
+            &[],
+        );
+        assert_eq!(status, 200);
+        let waited = started.elapsed();
+        assert!(
+            waited < std::time::Duration::from_secs(2),
+            "빌드가 도는 동안 {waited:?} 기다렸습니다"
+        );
+        let (status, preview) = building.join().unwrap();
+        assert_eq!(status, 200, "{preview}");
+    });
+}
+
+#[test]
+fn 빌드가_실패하면_로그의_끝을_돌려주되_레이어의_폴더_경로는_가린다() {
+    let mut bench = bench!();
+    let instance = bench.instance();
+    let token = bench.token(&instance, &ALL);
+    let work = bench.clone(&instance, &token, "broken");
+    // npm 의 오류처럼 홈과 작업 폴더의 경로를 찍고 실패한다
+    let manifest = fs::read_to_string(work.join("orbital.toml"))
+        .unwrap()
+        .replace(
+            "build = \"node --check server.js\"",
+            "build = \"echo 홈은 $HOME && echo 폴더는 $(pwd) && exit 3\"",
+        );
+    fs::write(work.join("orbital.toml"), manifest).unwrap();
+    assert_eq!(bench.push(&instance, &token, &work, "깨진 빌드").0, 200);
+    let (status, body) = bench.preview(&instance, &token);
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (422, Some("build_failed"))
+    );
+    let log = body["details"][0].as_str().unwrap();
+    assert!(log.contains("홈은") && log.contains("폴더는"), "{log}");
+    let home = fs::canonicalize(bench.scratch.path("home")).unwrap();
+    for hidden in [bench.scratch.path("home"), home] {
+        assert!(!log.contains(&hidden.display().to_string()), "{log}");
+    }
+}
+
+// ---- 선언에서 뺀 역할 ----
+
+/// 이 인스턴스의 역할 가운데 `auditor` 의 것.
+fn auditor_roles(instance: &str) -> Vec<String> {
+    let url = std::env::var("ORBITAL_PG").unwrap();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    client
+        .query(
+            "SELECT rolname FROM pg_roles WHERE rolname LIKE $1 ORDER BY 1",
+            &[&format!("i_{instance}_%auditor")],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// 작업 폴더의 선언과 권한 표에 업무 역할 `auditor`(읽기만)를 더하거나 뺀다.
+fn with_auditor(work: &Path, on: bool) {
+    let manifest = fs::read_to_string(work.join("orbital.toml")).unwrap();
+    let access = fs::read_to_string(work.join("db/access.toml")).unwrap();
+    let (manifest, access) = if on {
+        (
+            manifest.replace("roles = [\"member\"]", "roles = [\"member\", \"auditor\"]"),
+            format!("{access}auditor = \"read\"\n"),
+        )
+    } else {
+        (
+            manifest.replace("roles = [\"member\", \"auditor\"]", "roles = [\"member\"]"),
+            access.replace("auditor = \"read\"\n", ""),
+        )
+    };
+    fs::write(work.join("orbital.toml"), manifest).unwrap();
+    fs::write(work.join("db/access.toml"), access).unwrap();
+}
+
+#[test]
+fn 선언에서_뺀_업무_역할은_승격에서_걷고_주인인_것이_있으면_멈추며_앞의_release_로_되돌리면_다시_선다()
+ {
+    let mut bench = bench!();
+    let instance = bench.instance();
+    let token = bench.token(&instance, &ALL);
+    let path = |tail: &str| format!("/v1/instances/{instance}/{tail}");
+    let ship = |bench: &Bench| -> (u16, Value) {
+        let (status, preview) = bench.preview(&instance, &token);
+        assert_eq!(status, 200, "{preview}");
+        let release = preview["release"].as_str().unwrap().to_owned();
+        let (status, body) = bench.post(
+            &path("promotion-requests"),
+            &token,
+            json!({ "release": release }),
+        );
+        assert_eq!(status, 200, "{body}");
+        bench.promote(&instance, &release, "customer")
+    };
+    let work = bench.clone(&instance, &token, "work");
+
+    // 역할을 더해 올린다
+    with_auditor(&work, true);
+    assert_eq!(
+        bench.push(&instance, &token, &work, "감사 역할을 더한다").0,
+        200
+    );
+    let (status, body) = ship(&bench);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        auditor_roles(&instance),
+        vec![
+            format!("i_{instance}_r_auditor"),
+            format!("i_{instance}_s_web_auditor")
+        ]
+    );
+
+    // 뺀 release 를 올리면 묶음과 로그인이 걷히고 권한 검사를 지난다(남았으면 어긋남으로 보아 오르지 못한다)
+    with_auditor(&work, false);
+    assert_eq!(
+        bench.push(&instance, &token, &work, "감사 역할을 뺀다").0,
+        200
+    );
+    let (status, body) = ship(&bench);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(auditor_roles(&instance), Vec::<String>::new());
+
+    // 다시 더하면 다시 선다
+    with_auditor(&work, true);
+    assert_eq!(bench.push(&instance, &token, &work, "다시 더한다").0, 200);
+    let (status, body) = ship(&bench);
+    assert_eq!(status, 200, "{body}");
+    let (_, production) = bench.call("GET", &path("production"), Some(FACTORY), &[]);
+    let with_role = production["release"].as_str().unwrap().to_owned();
+    assert_eq!(auditor_roles(&instance).len(), 2);
+
+    // 그 역할이 무엇의 주인이면 걷지 않고 승격을 멈춘다. 운영은 그대로다
+    let pg_url = std::env::var("ORBITAL_PG").unwrap();
+    let mut config: postgres::Config = pg_url.parse().unwrap();
+    config.dbname(&format!("i_{instance}"));
+    let mut admin = config.connect(postgres::NoTls).unwrap();
+    admin
+        .batch_execute(&format!(
+            "CREATE SEQUENCE todo.held; ALTER SEQUENCE todo.held OWNER TO i_{instance}_r_auditor"
+        ))
+        .unwrap();
+    with_auditor(&work, false);
+    assert_eq!(bench.push(&instance, &token, &work, "또 뺀다").0, 200);
+    let (status, body) = ship(&bench);
+    assert_eq!(status, 409, "{body}");
+    let message = body["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("i_{instance}_r_auditor")),
+        "{message}"
+    );
+    assert!(message.contains("주인"), "{message}");
+    let (_, production) = bench.call("GET", &path("production"), Some(FACTORY), &[]);
+    assert_eq!(production["release"], json!(with_role));
+    assert_eq!(auditor_roles(&instance).len(), 2);
+    assert_eq!(
+        app("GET", &format!("{}/health", url(&production)), None, "").0,
+        200
+    );
+    admin.batch_execute("DROP SEQUENCE todo.held").unwrap();
+
+    // 역할을 걷은 뒤 새 release 가 운영에서 서지 못하면 앞의 release 로 되돌아가고, 걷은 역할이 다시 선다
+    let original = fs::read_to_string(work.join("server.js")).unwrap();
+    fs::write(
+        work.join("server.js"),
+        format!("if (process.env.ORBITAL_STAGE === \"production\") process.exit(1);\n{original}"),
+    )
+    .unwrap();
+    assert_eq!(
+        bench
+            .push(&instance, &token, &work, "운영에서 뜨지 않는다")
+            .0,
+        200
+    );
+    let (status, body) = ship(&bench);
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (422, Some("start_failed")),
+        "{body}"
+    );
+    let (_, production) = bench.call("GET", &path("production"), Some(FACTORY), &[]);
+    assert_eq!(production["release"], json!(with_role));
+    assert_eq!(auditor_roles(&instance).len(), 2);
+    // 다시 선 로그인으로 DB 에 붙는다
+    let mut login = config.clone();
+    login.user(&format!("i_{instance}_s_web_auditor"));
+    assert!(login.connect(postgres::NoTls).is_ok());
 }

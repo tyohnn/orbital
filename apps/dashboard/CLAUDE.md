@@ -28,6 +28,7 @@
 ```
 npx supabase start                         # apps/dashboard 에서. 로컬 Supabase
 ORBITAL_PG=… npm run test:dashboard        # 루트에서. orbitald 를 짓고 대시보드의 테스트를 돈다(DASHBOARD_DATABASE_URL 을 주면 Postgres 계약까지)
+                                           # orbitald 의 기록은 그 클러스터의 `orbital_control` 에 두고 끝나면 걷는다(이미 있으면 돌지 않는다)
 ORBITAL_PG=… E2E_SUPABASE_ANON_KEY=… npm run e2e -w @harmony/orbital-dashboard   # 로컬 Supabase + orbitald + 프로덕션 빌드
 ```
 

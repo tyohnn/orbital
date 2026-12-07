@@ -17,10 +17,13 @@ import { after, before, test } from "node:test";
 import { OrbitalAppError, identityOf, orbitalApp } from "../src/app.ts";
 import { createOrbital } from "../src/server.ts";
 import type { Orbital } from "../src/server.ts";
+import { controlDatabase, dropControlDatabase } from "./control.ts";
 
 const root = resolve(import.meta.dirname, "../../..");
 const bin = (name: string): string => join(process.env.CARGO_TARGET_DIR ?? join(root, "target"), "debug", name);
 const pg = process.env.ORBITAL_PG;
+/** 이 테스트의 `orbitald` 가 기록을 두는 control database. */
+const control = controlDatabase();
 const skip = pg === undefined ? "ORBITAL_PG 가 없어 건너뜁니다. scripts/pg-local.sh 로 띄워 주세요" : false;
 
 const FACTORY = "sk_test_app_factory";
@@ -41,15 +44,6 @@ function git(folder: string, ...args: string[]): string
         ["-c", "user.name=agent", "-c", "user.email=agent@example.invalid", "-c", "commit.gpgsign=false", ...args],
         { cwd: folder, encoding: "utf8" },
     ).trim();
-}
-
-function agent(folder: string, token: string, ...args: string[]): string
-{
-    return execFileSync(bin("orbital"), args, {
-        cwd: folder,
-        encoding: "utf8",
-        env: { PATH: process.env.PATH ?? "", ORBITAL_URL: url, ORBITAL_INSTANCE: instance, ORBITAL_TOKEN: token },
-    });
 }
 
 async function freePort(): Promise<number>
@@ -142,6 +136,7 @@ before(async () =>
             PATH: process.env.PATH ?? "",
             ORBITAL_HOME: join(scratch, "home"),
             ORBITAL_PG: pg,
+            ORBITAL_CONTROL_DB: control,
             ORBITAL_SERVICE_KEYS: `factory=${FACTORY}`,
             // 팩토리의 메일 키 없이 운영에 올린다. 개발용 메일함을 명시해 켠다
             ORBITAL_DEV_MAIL: "outbox",
@@ -179,12 +174,9 @@ before(async () =>
 
     // 운영까지 세운다
     instance = (await orbital.instances.create({ app: "todo", from: "v1" })).id;
-    const session = await orbital.sessions.open({ instance, can: ["source", "preview", "rehearse"], ttlSeconds: 600 });
-    agent(scratch, session.token, "clone", "work");
-    const work = join(scratch, "work");
-    const preview = agent(work, session.token, "preview");
-    const release = preview.split("release ")[1]?.trim().split(/\s+/)[0] ?? "";
-    agent(work, session.token, "request-promotion", release);
+    const work = await orbital.works.open({ instance, can: ["source", "preview", "rehearse"], ttlSeconds: 600 });
+    const { release } = await work.preview();
+    await work.requestPromotion(release);
     const production = await orbital.releases.promote({
         instance,
         release,
@@ -202,6 +194,10 @@ after(async () =>
         await orbital.instances.destroy(instance).catch(() => undefined);
     }
     server?.kill();
+    if (pg !== undefined)
+    {
+        dropControlDatabase(pg, control);
+    }
     if (scratch !== "")
     {
         rmSync(scratch, { recursive: true, force: true });

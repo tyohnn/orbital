@@ -1,12 +1,12 @@
 // 이미 떠 있는 레이어에 밖에서 붙어 한 바퀴를 돈다. 테스트가 아니라 실물 확인용 스크립트다(`node --test` 가 줍지 않는 이름이다).
 //
 //   ORBITAL_URL=https://<레이어의 바깥 주소> ORBITAL_SERVICE_KEY=… node sdk/typescript/test/remote-lap.ts open
-//   ORBITAL_URL=… ORBITAL_INSTANCE=… ORBITAL_TOKEN=… ORBITAL_BIN=…/orbital node sdk/typescript/test/remote-lap.ts agent
+//   ORBITAL_URL=… ORBITAL_INSTANCE=… ORBITAL_TOKEN=… node sdk/typescript/test/remote-lap.ts agent
 //   ORBITAL_URL=… ORBITAL_SERVICE_KEY=… node sdk/typescript/test/remote-lap.ts promote <인스턴스> <release>
 //   ORBITAL_URL=… ORBITAL_SERVICE_KEY=… node sdk/typescript/test/remote-lap.ts destroy <인스턴스>
 //
-// 팩토리의 서버(`open` · `promote` · `destroy`, SDK 와 service key)와 에이전트의 sandbox(`agent`, `orbital` CLI 와 토큰)는
-// 서로 다른 기계일 수 있어서 걸음을 나눴다. 스캐폴드는 한 바퀴 테스트의 것(`fixtures/todo`)이다.
+// 팩토리의 서버(`open` · `promote` · `destroy`, SDK 와 service key)와 작업의 걸음(`agent`, 작업의 토큰과 `git`)은
+// 서로 다른 기계일 수 있어서 걸음을 나눴다. 에이전트는 레이어를 직접 부르지 않으므로 `agent` 는 팩토리의 서버가 작업의 토큰으로 하는 일을 흉내 낸다. 스캐폴드는 한 바퀴 테스트의 것(`fixtures/todo`)이다.
 // 운영의 앱에 사람으로 들어가 보는 일은 하지 않는다. 그 주소가 밖에서 닿는지는 레이어를 세운 자리마다 다르다.
 // 걸음마다 걸린 시간을 JSON 한 줄로 찍는다. `open` 의 줄에는 에이전트에게 건넬 토큰이 실린다.
 
@@ -77,22 +77,35 @@ try
     }
     else if (phase === "agent")
     {
-        // 에이전트의 자리에는 주소 · 인스턴스 · 토큰만 있다
-        const bin = resolve(need("ORBITAL_BIN"));
-        need("ORBITAL_INSTANCE");
-        need("ORBITAL_TOKEN");
-        const agent = (folder: string, ...args: string[]): string =>
-            execFileSync(bin, args, { cwd: folder, encoding: "utf8" });
-        await step("clone", () => agent(scratch, "clone", "work"));
+        // 작업의 자리에는 주소 · 인스턴스 · 토큰만 있다. git 은 레이어의 git 의 길에 토큰을 머리말로 싣고, 나머지는 작업의 토큰으로 부른다
+        const instance = need("ORBITAL_INSTANCE");
+        const token = need("ORBITAL_TOKEN");
+        const base = `${url.replace(/\/+$/, "")}/v1/instances/${encodeURIComponent(instance)}`;
+        const auth = ["-c", `http.extraHeader=Authorization: Bearer ${token}`];
+        const as = async (path: string, body?: unknown): Promise<Record<string, unknown>> =>
+        {
+            const response = await fetch(`${base}${path}`, {
+                method: "POST",
+                headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+                body: body === undefined ? null : JSON.stringify(body),
+            });
+            const reply = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+            if (!response.ok)
+            {
+                throw new Error(`${path} 가 ${response.status} 로 답했습니다: ${JSON.stringify(reply)}`);
+            }
+            return reply;
+        };
+        await step("clone", () => git(scratch, ...auth, "clone", "--quiet", `${base}/git`, "work"));
         const work = join(scratch, "work");
         const source = readFileSync(join(work, "server.js"), "utf8");
         writeFileSync(join(work, "server.js"), source.replace("version: 1", "version: 2"));
         git(work, "commit", "--quiet", "-am", "버전을 올린다");
-        await step("push", () => agent(work, "push"));
-        const preview = await step("preview", () => agent(work, "preview"));
-        const release = preview.split("release ")[1]?.trim().split(/\s+/)[0] ?? "";
-        await step("rehearse", () => agent(work, "rehearse", release));
-        await step("request_promotion", () => agent(work, "request-promotion", release));
+        await step("push", () => git(work, ...auth, "push", "--quiet", "origin", "HEAD:main"));
+        const preview = await step("preview", () => as("/previews"));
+        const release = typeof preview.release === "string" ? preview.release : "";
+        await step("rehearse", () => as("/rehearsals", { release }));
+        await step("request_promotion", () => as("/promotion-requests", { release }));
         console.log(JSON.stringify({ release, took_ms: took }));
     }
     else if (phase === "promote")

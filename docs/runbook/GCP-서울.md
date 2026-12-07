@@ -46,6 +46,8 @@ GCP 서울에 계속 서 있는 개발용 레이어 하나를 세우고 다루�
 1. `main` 에서 `cargo build --release -p orbital-server -p orbital-cli` 로 짓습니다(glibc 2.39 에서 지은 것이 26.04 에서 돕니다).
 2. `orbitald` · `orbital` 을 묶어 `orb-files` 에 새 버전으로 올립니다(`gcloud artifacts generic upload --package orb --version <n>`).
 3. VM 에서 받아 `/usr/local/bin` 에 놓고 `systemctl restart orbitald` 합니다. 다시 뜨면 운영 중인 인스턴스의 router 가 자는 채로 다시 서고, 프리뷰는 되살리지 않습니다.
+4. 기록을 control database 에 두는 판(2026-11-27 의 병합 뒤)으로 처음 바꾸면, 뜰 때 `ORBITAL_HOME` 의 옛 기록 파일(`registry.json` 의 조직과 키 포함)을
+   같은 클러스터의 `orbital_control` 로 한 트랜잭션에 옮기고 `*.imported` 로 이름을 바꿉니다. 키는 sha256 그대로 옮겨 대시보드가 가진 키가 계속 통합니다.
 
 ## 지우기
 

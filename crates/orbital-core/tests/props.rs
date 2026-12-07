@@ -59,6 +59,8 @@ fn manifest_with(api: &[bool; 3], worker: &[bool; 3], auth: bool) -> ValidManife
         path: path.to_owned(),
         roles: pick(mask),
         auth: ServiceAuth::Optional,
+        public: Vec::new(),
+        fallback: None,
     };
     Manifest {
         services: vec![
@@ -328,6 +330,7 @@ proptest! {
 fn capability() -> impl Strategy<Value = Capability> {
     prop_oneof![
         Just(Capability::Source),
+        Just(Capability::SourceRead),
         Just(Capability::Preview),
         Just(Capability::Rehearse),
         Just(Capability::SecretsRequest)
@@ -353,6 +356,7 @@ fn action() -> impl Strategy<Value = Action> {
         Just(Action::RolloutView),
         Just(Action::RolloutManage),
         Just(Action::RestoreInstance),
+        Just(Action::Events),
     ]
 }
 
@@ -369,7 +373,7 @@ fn token() -> impl Strategy<Value = Token> {
     (
         organization(),
         instance(),
-        proptest::collection::btree_set(capability(), 0..=4),
+        proptest::collection::btree_set(capability(), 0..=5),
         0u64..6,
     )
         .prop_map(|(organization, instance, can, expires_at)| Token {
@@ -391,7 +395,7 @@ fn request() -> impl Strategy<Value = Request> {
     )
 }
 
-/// 운영을 바꾸는 일. 구현의 `Action::needs` 와 따로 적는다.
+/// 토큰으로 하지 못하는 일: 운영을 바꾸는 일과 조직 전체의 일(이벤트 · 웹훅). 구현의 `Action::needs` 와 따로 적는다.
 fn touches_production(action: Action) -> bool {
     matches!(
         action,
@@ -402,6 +406,7 @@ fn touches_production(action: Action) -> bool {
             | Action::SecretsWrite
             | Action::RolloutManage
             | Action::RestoreInstance
+            | Action::Events
     )
 }
 
@@ -433,6 +438,39 @@ proptest! {
         wider.can.insert(extra);
         if judge(&token, &request) == Verdict::Allow {
             prop_assert_eq!(judge(&wider, &request), Verdict::Allow);
+        }
+    }
+}
+
+/// git 의 길 넷. 받기와 올리기마다 광고와 주고받기가 있다.
+fn git_route() -> impl Strategy<Value = (&'static str, &'static [&'static str], &'static str)> {
+    prop_oneof![
+        Just(("GET", &["info", "refs"][..], "service=git-upload-pack")),
+        Just(("GET", &["info", "refs"][..], "service=git-receive-pack")),
+        Just(("POST", &["git-upload-pack"][..], "")),
+        Just(("POST", &["git-receive-pack"][..], "")),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn 어떤_토큰도_다른_인스턴스의_git_에_닿지_못한다(
+        token in token(),
+        organization in organization(),
+        instance in instance(),
+        (method, tail, query) in git_route(),
+        at in 0u64..6,
+    ) {
+        let route = orbital_core::git::route(method, tail, query).expect("정해진 길이다");
+        let request = Request { organization: organization.clone(), instance: instance.clone(), action: route.service().action(), at };
+        let verdict = judge(&token, &request);
+        if token.instance != instance || token.organization != organization {
+            // 다른 인스턴스는 만료됐는지도, 능력이 있는지도 알려 주지 않고 없는 것으로 답한다
+            prop_assert_eq!(verdict, Verdict::Deny(DenyReason::NotFound));
+        }
+        // 올리기는 받기만 하는 능력으로 열리지 않는다
+        if method == "POST" && tail == ["git-receive-pack"] && !token.can.contains(&Capability::Source) {
+            prop_assert_ne!(verdict, Verdict::Allow);
         }
     }
 }
@@ -758,6 +796,8 @@ mod secrets {
                     path: "/".to_owned(),
                     roles: Vec::new(),
                     auth: ServiceAuth::Optional,
+                    public: Vec::new(),
+                    fallback: None,
                 }],
                 secrets: Secrets {
                     generated: Vec::new(),
@@ -801,8 +841,8 @@ mod hosts {
     use orbital_core::name::InstanceId;
     use proptest::prelude::*;
 
-    /// 하위 도메인 자리에 올 조각. 머리말이 겹치는 식별자 둘을 두고, 모양이 틀린 것을 섞는다.
-    const LABELS: [&str; 12] = [
+    /// 하위 도메인 자리에 올 조각. 머리말이 겹치는 식별자 둘을 두고, 모양이 틀린 것과 대문자를 섞는다.
+    const LABELS: [&str; 13] = [
         "k3f9x2ab",
         "k3f9x2abc",
         "k3f9x2ab-preview",
@@ -815,8 +855,9 @@ mod hosts {
         "-preview",
         "k3f9x2ab.",
         "k3f9x2ab-Preview",
+        "K3f9X2aBc-PREVIEW",
     ];
-    /// 기준 도메인 앞에 붙어 인스턴스로 가는 머리. 이 넷 말고는 어디로도 가지 않는다.
+    /// 대소문자를 접은 머리 가운데 인스턴스로 가는 것. 이 넷 말고는 어디로도 가지 않는다.
     const HEADS: [(&str, &str, bool); 4] = [
         ("k3f9x2ab.", "k3f9x2ab", false),
         ("k3f9x2abc.", "k3f9x2abc", false),
@@ -825,20 +866,41 @@ mod hosts {
     ];
     const SEPARATORS: [&str; 3] = [".", "", ".."];
     const BASES: [&str; 2] = ["orbital.test", "orbital.test:7480"];
-    const SUFFIXES: [&str; 8] = [
+    /// 꼬리. 대소문자만 다른 것, 끝에 점이 하나 · 둘 붙은 것(포트 앞의 점 포함)을 섞는다.
+    const SUFFIXES: [&str; 14] = [
         "orbital.test",
         "orbital.test:7480",
         "orbital.test:7481",
         "evilorbital.test",
         "orbital.test.",
+        "orbital.test..",
+        "orbital.test.:7480",
+        "ORBITAL.Test",
+        "Orbital.TEST.:7480",
         "test",
         "orbital.test.other",
+        "orbital.test:07480",
+        "orbital.test:",
         "",
     ];
 
+    /// 오라클이 아는, 기준 도메인과 같은 곳을 가리키는 꼬리. 대소문자를 접고 이름 끝의 점 하나를 떼면 기준 도메인과 글자까지 같은 것만 적었다.
+    fn same_base(suffix: &str, base: &str) -> bool {
+        match base {
+            "orbital.test" => matches!(suffix, "orbital.test" | "orbital.test." | "ORBITAL.Test"),
+            "orbital.test:7480" => {
+                matches!(
+                    suffix,
+                    "orbital.test:7480" | "orbital.test.:7480" | "Orbital.TEST.:7480"
+                )
+            }
+            _ => false,
+        }
+    }
+
     proptest! {
         #[test]
-        fn 어떤_호스트든_기준_도메인_아래의_한_조각이_아니면_어느_인스턴스로도_가지_않는다(
+        fn 어떤_호스트든_대소문자와_끝의_점을_접어_기준_도메인_아래의_한_조각이_아니면_어느_인스턴스로도_가지_않는다(
             label in 0..LABELS.len(),
             separator in 0..SEPARATORS.len(),
             suffix in 0..SUFFIXES.len(),
@@ -847,10 +909,11 @@ mod hosts {
             let head = format!("{}{}", LABELS[label], SEPARATORS[separator]);
             let host = format!("{head}{}", SUFFIXES[suffix]);
             let base_text = BASES[base];
-            // 오라클: 꼬리가 기준 도메인과 한 글자도 다르지 않고, 그 앞이 인스턴스 하나의 머리와 한 글자도 다르지 않을 때만 간다
+            // 오라클: 꼬리가 기준 도메인과 같은 곳(위의 목록)이고, 소문자로 접은 머리가 인스턴스 하나의 머리와 한 글자도 다르지 않을 때만 간다
+            let folded = head.to_ascii_lowercase();
             let expected = HEADS
                 .iter()
-                .find(|(known, _, _)| SUFFIXES[suffix] == base_text && head == *known)
+                .find(|(known, _, _)| same_base(SUFFIXES[suffix], base_text) && folded == *known)
                 .map(|(_, id, preview)| {
                     let instance = InstanceId::parse(id).unwrap();
                     if *preview { HostTarget::Preview(instance) } else { HostTarget::Production(instance) }
@@ -860,7 +923,7 @@ mod hosts {
         }
 
         #[test]
-        fn 어떤_호스트든_인스턴스로_간다면_그_호스트는_그_인스턴스의_하위_도메인_그대로다(
+        fn 어떤_호스트든_인스턴스로_간다면_대소문자와_이름_끝의_점_하나를_접은_호스트는_그_인스턴스의_하위_도메인_그대로다(
             host in "[a-zA-Z0-9.:-]{0,32}",
             base in 0..BASES.len(),
         ) {
@@ -870,7 +933,13 @@ mod hosts {
                     HostTarget::Production(instance) => format!("{}.{base}", instance.as_str()),
                     HostTarget::Preview(instance) => format!("{}-preview.{base}", instance.as_str()),
                 };
-                prop_assert_eq!(host, canonical);
+                let lower = host.to_ascii_lowercase();
+                let (name, port) = match lower.split_once(':') {
+                    Some((name, port)) => (name.to_owned(), format!(":{port}")),
+                    None => (lower.clone(), String::new()),
+                };
+                let name = name.strip_suffix('.').unwrap_or(&name);
+                prop_assert_eq!(format!("{name}{port}"), canonical);
             }
         }
     }
@@ -1039,6 +1108,7 @@ mod rollout {
     fn capability() -> impl Strategy<Value = Capability> {
         prop_oneof![
             Just(Capability::Source),
+            Just(Capability::SourceRead),
             Just(Capability::Preview),
             Just(Capability::Rehearse),
             Just(Capability::SecretsRequest)
@@ -1227,6 +1297,7 @@ mod backup {
     fn capability() -> impl Strategy<Value = Capability> {
         prop_oneof![
             Just(Capability::Source),
+            Just(Capability::SourceRead),
             Just(Capability::Preview),
             Just(Capability::Rehearse),
             Just(Capability::SecretsRequest)
@@ -1295,47 +1366,644 @@ mod backup {
     }
 }
 
-// ---- 팩토리의 service key ----
+// ---- 일정의 cron 식 ----
 
-/// 키 넷과, 만들기(참) · 폐기(거짓, 몇 번째 키)의 차례.
-fn key_steps() -> impl Strategy<Value = (bool, Vec<(bool, usize)>)> {
-    (
-        any::<bool>(),
-        prop::collection::vec((any::<bool>(), 0usize..4), 0..24),
-    )
+mod cron {
+    use orbital_core::cron::Cron;
+    use proptest::prelude::*;
+
+    /// 칸 하나: 식에 적을 글과, 생성기가 아는 맞는 값의 집합(구현을 부르지 않고 만든다).
+    fn field(low: u32, high: u32) -> impl Strategy<Value = (String, Vec<u32>)> {
+        prop_oneof![
+            Just(("*".to_owned(), (low..=high).collect())),
+            (low..=high).prop_map(|value| (value.to_string(), vec![value])),
+            (low..=high, low..=high).prop_map(|(a, b)| {
+                let (from, to) = (a.min(b), a.max(b));
+                (format!("{from}-{to}"), (from..=to).collect())
+            }),
+            (1u32..=7).prop_map(move |step| (
+                format!("*/{step}"),
+                (low..=high).step_by(step as usize).collect()
+            )),
+            proptest::collection::btree_set(low..=high, 1..4).prop_map(|values| (
+                values
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                values.into_iter().collect()
+            )),
+        ]
+    }
+
+    /// 유닉스 초를 (월, 일, 시, 분, 요일)로. 구현과 다른 길로 센다: 해와 달을 앞에서부터 빼 나간다.
+    fn calendar(at: u64) -> (u32, u32, u32, u32, u32) {
+        let mut days = at / 86_400;
+        let weekday = ((days + 4) % 7) as u32;
+        let leap = |year: u64| {
+            (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+        };
+        let mut year = 1970;
+        loop {
+            let length = if leap(year) { 366 } else { 365 };
+            if days < length {
+                break;
+            }
+            days -= length;
+            year += 1;
+        }
+        let lengths = [
+            31,
+            if leap(year) { 29 } else { 28 },
+            31,
+            30,
+            31,
+            30,
+            31,
+            31,
+            30,
+            31,
+            30,
+            31,
+        ];
+        let mut month = 0;
+        while days >= lengths[month] {
+            days -= lengths[month];
+            month += 1;
+        }
+        let minute_of_day = (at % 86_400) / 60;
+        (
+            month as u32 + 1,
+            days as u32 + 1,
+            (minute_of_day / 60) as u32,
+            (minute_of_day % 60) as u32,
+            weekday,
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+
+        #[test]
+        fn 다음_때는_언제나_지금보다_뒤이고_식에_맞으며_그_사이에_맞는_분이_없다(
+            minute in field(0, 59),
+            hour in field(0, 23),
+            day in field(1, 31),
+            month in field(1, 12),
+            weekday in field(0, 6),
+            // 2020 년부터 2040 년 사이의 아무 초
+            now in 1_577_836_800u64..2_208_988_800u64,
+        ) {
+            let text = format!("{} {} {} {} {}", minute.0, hour.0, day.0, month.0, weekday.0);
+            let either = !day.0.starts_with('*') && !weekday.0.starts_with('*');
+            let fits = |at: u64| {
+                let (m, d, h, min, w) = calendar(at);
+                let on_day = if either {
+                    day.1.contains(&d) || weekday.1.contains(&w)
+                } else {
+                    day.1.contains(&d) && weekday.1.contains(&w)
+                };
+                month.1.contains(&m) && on_day && hour.1.contains(&h) && minute.1.contains(&min)
+            };
+            match Cron::parse(&text) {
+                // 오지 않는 식(2월 30일)만 받지 않는다. 그 식은 400년 안에 맞는 날이 정말로 없다
+                Err(_) => {
+                    let months_with_day = |d: u32| match d { 31 => vec![1, 3, 5, 7, 8, 10, 12], 30 => vec![1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], _ => (1..=12).collect() };
+                    prop_assert!(!either && !day.1.iter().any(|d| months_with_day(*d).iter().any(|m| month.1.contains(m))), "{text}");
+                }
+                Ok(cron) => {
+                    let next = cron.next_after(now).expect("받은 식은 언젠가 온다");
+                    prop_assert!(next > now, "{text}: {next} <= {now}");
+                    prop_assert_eq!(next % 60, 0);
+                    prop_assert!(fits(next), "{}: {} 은 식에 맞지 않습니다 {:?}", text, next, calendar(next));
+                    prop_assert!(cron.matches(next));
+                    // 사이의 분은 맞지 않는다. 사흘까지 분마다 본다
+                    let mut at = (now / 60 + 1) * 60;
+                    while at < next && at < now + 3 * 86_400 {
+                        prop_assert!(!fits(at), "{}: 사이의 {} 이 맞습니다", text, at);
+                        at += 60;
+                    }
+                }
+            }
+        }
+    }
 }
 
-proptest! {
-    #[test]
-    fn 어떤_차례로_만들고_폐기하든_환경_변수의_키가_없는_조직에는_살아_있는_키가_언제나_하나는_남는다(
-        (bootstrap, steps) in key_steps()
-    ) {
-        use orbital_core::keys::{KeyState, Revoke, judge_revoke};
-        // 조직은 첫 키 하나로 시작한다
-        let mut keys = vec![KeyState { id: "k0".to_owned(), revoked: false }];
-        for (create, pick) in steps {
-            if create {
-                let id = format!("k{}", keys.len());
-                keys.push(KeyState { id, revoked: false });
-                continue;
+// ---- 놓인 자리와 넘겨 주기 ----
+
+mod placement {
+    use orbital_core::placement::{Errand, Route, Unforwarded, route};
+    use proptest::prelude::*;
+
+    /// 어느 기계나 하는 일. 구현의 `reach` 를 부르지 않고 따로 적는다(기록과 인스턴스의 DB 에만 닿는 일).
+    const ANYWHERE: [Errand; 7] = [
+        Errand::Work,
+        Errand::ProductionView,
+        Errand::Users,
+        Errand::Secrets,
+        Errand::Rollout,
+        Errand::Organization,
+        Errand::Events,
+    ];
+
+    fn errand() -> impl Strategy<Value = Errand> {
+        proptest::sample::select(Errand::ALL.to_vec())
+    }
+
+    /// 기계의 이름은 셋뿐이라 같은 기계와 다른 기계가 자주 나온다. `a` 와 `ab` 는 머리가 겹친다.
+    fn machine() -> impl Strategy<Value = &'static str> {
+        proptest::sample::select(vec!["a", "ab", "b"])
+    }
+
+    proptest! {
+        #[test]
+        fn 어떤_일이든_넘겨받은_요청은_다시_넘기지_않는다(
+            errand in errand(), placed in machine(), here in machine(), known in any::<bool>()
+        ) {
+            let routed = route(errand, placed, here, true, known);
+            prop_assert!(!matches!(routed, Route::Forward { .. }), "{:?}", routed);
+            // 넘기지 않는 대신 하지 않을 일은 「넘겨받았다」는 까닭으로 놓인 기계의 이름과 함께 거절한다
+            if placed != here && !ANYWHERE.contains(&errand) {
+                prop_assert_eq!(routed, Route::Refuse { machine: placed.to_owned(), why: Unforwarded::AlreadyForwarded });
             }
-            let id = format!("k{pick}");
-            let live_before = keys.iter().filter(|key| !key.revoked).count();
-            let target = keys.iter().position(|key| key.id == id);
-            let verdict = judge_revoke(&keys, &id, bootstrap);
-            // 기대값은 판정을 다시 부르지 않고 센 수에서 바로 찾는다
-            let expected = match target {
-                None => Revoke::NotFound,
-                Some(index) if keys[index].revoked => Revoke::AlreadyRevoked,
-                Some(_) if live_before == 1 && !bootstrap => Revoke::LastLiveKey,
-                Some(_) => Revoke::Revoke,
+        }
+
+        #[test]
+        fn 어느_기계나_하는_일은_넘기지_않고_받은_기계가_한다(
+            errand in proptest::sample::select(ANYWHERE.to_vec()),
+            placed in machine(), here in machine(), forwarded in any::<bool>(), known in any::<bool>()
+        ) {
+            prop_assert_eq!(route(errand, placed, here, forwarded, known), Route::Here);
+        }
+
+        #[test]
+        fn 놓인_기계가_아닌_곳이_처음_받은_놓인_기계의_일은_주소를_알_때만_넘긴다(
+            errand in errand(), placed in machine(), here in machine(), known in any::<bool>()
+        ) {
+            let expected = if placed == here || ANYWHERE.contains(&errand) {
+                Route::Here
+            } else if known {
+                Route::Forward { machine: placed.to_owned() }
+            } else {
+                Route::Refuse { machine: placed.to_owned(), why: Unforwarded::NoAddress }
             };
-            prop_assert_eq!(verdict, expected);
-            if let (Revoke::Revoke, Some(index)) = (verdict, target) {
-                keys[index].revoked = true;
+            prop_assert_eq!(route(errand, placed, here, false, known), expected);
+        }
+    }
+}
+
+// ---- 조직과 service key ----
+
+mod organization {
+    use orbital_core::organization::{
+        Caller, KeyFacts, Kind, OperatorIssue, OperatorRefusal, OrganizationState, Presented,
+        RevokeRefusal, Revoking, judge_key, judge_new_instance, judge_operator_issue, judge_revoke,
+    };
+    use orbital_core::scope::OrganizationId;
+    use proptest::prelude::*;
+
+    /// 조직은 둘뿐이라 같은 조직과 다른 조직이 자주 나온다. `acme` 와 `acme2` 는 머리가 겹친다.
+    fn organization() -> impl Strategy<Value = OrganizationId> {
+        proptest::sample::select(vec!["acme", "acme2"])
+            .prop_map(|name| OrganizationId(name.to_owned()))
+    }
+
+    fn kind() -> impl Strategy<Value = Kind> {
+        proptest::sample::select(vec![Kind::Live, Kind::Test])
+    }
+
+    fn state() -> impl Strategy<Value = OrganizationState> {
+        (kind(), any::<bool>()).prop_map(|(kind, closed)| OrganizationState { kind, closed })
+    }
+
+    /// (실려 온 열쇠, 그 열쇠가 가리키는 조직, 거둔 것인가, 그 조직의 모습). 어디서 왔든 고르게 나온다.
+    fn presented() -> impl Strategy<Value = Presented> {
+        prop_oneof![
+            (organization(), proptest::option::of(state())).prop_map(|(organization, state)| {
+                Presented::Configured {
+                    organization,
+                    state,
+                }
+            }),
+            (
+                organization(),
+                any::<bool>(),
+                state(),
+                proptest::sample::select(vec!["key_a", "key_b"])
+            )
+                .prop_map(|(organization, revoked, state, key)| Presented::Recorded {
+                    key: key.to_owned(),
+                    organization,
+                    revoked,
+                    state,
+                }),
+            Just(Presented::Unknown),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn 거둔_열쇠는_어떤_조직의_어떤_모습에서도_받지_않는다(organization in organization(), state in state()) {
+            let presented = Presented::Recorded { key: "key_a".to_owned(), organization, revoked: true, state };
+            prop_assert!(judge_key(&presented).is_err());
+        }
+
+        #[test]
+        fn 닫힌_조직의_열쇠는_어디서_왔든_받지_않는다(presented in presented()) {
+            let closed = match &presented {
+                Presented::Configured { state, .. } => state.is_some_and(|state| state.closed),
+                Presented::Recorded { state, .. } => state.closed,
+                Presented::Unknown => false,
+            };
+            if closed {
+                prop_assert!(judge_key(&presented).is_err());
             }
-            if !bootstrap {
-                prop_assert!(keys.iter().any(|key| !key.revoked));
+        }
+
+        #[test]
+        fn 받아들인_열쇠의_주인은_언제나_그_열쇠가_가리키는_조직이다(presented in presented()) {
+            // 기대값은 생성한 입력에서 바로 읽는다
+            let expected = match &presented {
+                Presented::Configured { organization, state: Some(state) } if !state.closed => {
+                    Some(Caller { organization: organization.clone(), kind: state.kind, key: None })
+                }
+                Presented::Configured { organization, state: None } => {
+                    Some(Caller { organization: organization.clone(), kind: Kind::Live, key: None })
+                }
+                Presented::Recorded { key, organization, revoked: false, state } if !state.closed => {
+                    Some(Caller { organization: organization.clone(), kind: state.kind, key: Some(key.clone()) })
+                }
+                _ => None,
+            };
+            prop_assert_eq!(judge_key(&presented).ok(), expected);
+        }
+
+        #[test]
+        fn 어떤_조직의_열쇠도_다른_조직의_열쇠를_거두지_못하고_없는_것과_같다(
+            caller in organization(), owner in organization(), revoked in any::<bool>(), alive in 0u32..4, bootstrap in any::<bool>()
+        ) {
+            let target = KeyFacts { organization: owner.clone(), revoked };
+            let judged = judge_revoke(&caller, Some(&target), alive, bootstrap);
+            if caller != owner {
+                prop_assert_eq!(judged, Err(RevokeRefusal::NotFound));
+            }
+        }
+
+        #[test]
+        fn 살아_있는_열쇠가_하나뿐인_조직은_그_열쇠를_거두지_못한다(organization in organization(), alive in 0u32..2) {
+            let target = KeyFacts { organization: organization.clone(), revoked: false };
+            prop_assert_eq!(judge_revoke(&organization, Some(&target), alive, false), Err(RevokeRefusal::LastKey));
+        }
+
+        #[test]
+        fn 어떤_차례로_만들고_폐기하든_환경_변수의_키가_없는_조직에는_살아_있는_키가_언제나_하나는_남는다(
+            bootstrap in any::<bool>(),
+            steps in prop::collection::vec((any::<bool>(), 0usize..4), 0..24)
+        ) {
+            // 조직은 첫 키 하나로 시작한다. 키마다 거뒀는지만 둔다
+            let mine = OrganizationId("acme".to_owned());
+            let mut revoked = vec![false];
+            for (create, pick) in steps {
+                if create {
+                    revoked.push(false);
+                    continue;
+                }
+                let live_before = revoked.iter().filter(|gone| !**gone).count();
+                let target = revoked.get(pick).map(|gone| KeyFacts { organization: mine.clone(), revoked: *gone });
+                let verdict = judge_revoke(&mine, target.as_ref(), u32::try_from(live_before).unwrap(), bootstrap);
+                // 기대값은 판정을 다시 부르지 않고 센 수에서 바로 찾는다
+                let expected = match revoked.get(pick) {
+                    None => Err(RevokeRefusal::NotFound),
+                    Some(true) => Ok(Revoking::AlreadyRevoked),
+                    Some(false) if live_before == 1 && !bootstrap => Err(RevokeRefusal::LastKey),
+                    Some(false) => Ok(Revoking::Revoke),
+                };
+                prop_assert_eq!(verdict, expected);
+                if verdict == Ok(Revoking::Revoke) {
+                    revoked[pick] = true;
+                }
+                if !bootstrap {
+                    prop_assert!(revoked.iter().any(|gone| !*gone));
+                }
+            }
+        }
+
+        #[test]
+        fn 운영자는_어떤_모습의_조직이든_살아_있는_키가_있으면_키를_보태지_않는다(
+            state in proptest::option::of(state()), alive in 0u32..3, bootstrap in any::<bool>()
+        ) {
+            let judged = judge_operator_issue(state.as_ref(), alive, bootstrap, OperatorIssue::Issue);
+            if alive > 0 {
+                prop_assert!(judged.is_err());
+            }
+            // 오라클: 열린 기록의 조직에 설정의 열쇠도 살아 있는 키도 없을 때만 낸다
+            let expected = !bootstrap && alive == 0 && state.is_some_and(|state| !state.closed);
+            prop_assert_eq!(judged.is_ok(), expected);
+            if bootstrap {
+                prop_assert_eq!(judged, Err(OperatorRefusal::Bootstrap));
+            }
+        }
+
+        #[test]
+        fn 시험용_조직은_어떤_상한에서도_상한보다_많이_세우지_못하고_운영의_조직은_상한을_받지_않는다(
+            state in proptest::option::of(state()), existing in 0u32..14, limit in 0u32..12
+        ) {
+            let open = state.is_none_or(|state| !state.closed);
+            let capped = state.is_some_and(|state| state.kind == Kind::Test);
+            let expected = open && (!capped || existing < limit);
+            prop_assert_eq!(judge_new_instance(state.as_ref(), existing, limit).is_ok(), expected);
+        }
+
+        #[test]
+        fn 상한_밖의_판정은_조직의_종류에_따라_달라지지_않는다(
+            closed in any::<bool>(), existing in 0u32..5, organization in organization(), revoked in any::<bool>()
+        ) {
+            // 상한(10) 아래에서 인스턴스를 세우는 판정과, 열쇠를 받는 판정은 시험용이든 운영이든 같다
+            let of = |kind| OrganizationState { kind, closed };
+            prop_assert_eq!(
+                judge_new_instance(Some(&of(Kind::Test)), existing, 10),
+                judge_new_instance(Some(&of(Kind::Live)), existing, 10)
+            );
+            let key = |kind| Presented::Recorded { key: "key_a".to_owned(), organization: organization.clone(), revoked, state: of(kind) };
+            prop_assert_eq!(
+                judge_key(&key(Kind::Test)).map(|caller| caller.organization),
+                judge_key(&key(Kind::Live)).map(|caller| caller.organization)
+            );
+        }
+    }
+}
+
+mod webhook {
+    use orbital_core::webhook::{
+        Address, Allow, ResolveRefusal, UrlProblem, judge_address, judge_resolved, judge_url,
+    };
+    use proptest::prelude::*;
+
+    /// 안쪽의 IPv4 대역(앞 바이트, 고정된 비트 수). 구현을 부르지 않고 따로 적는다.
+    const INSIDE_V4: [([u8; 2], u32); 7] = [
+        ([10, 0], 8),
+        ([172, 16], 12),
+        ([192, 168], 16),
+        ([127, 0], 8),
+        ([169, 254], 16),
+        ([100, 64], 10),
+        ([0, 0], 8),
+    ];
+
+    /// 대역 안의 아무 주소. 고정된 비트는 대역의 것을, 나머지는 무작위를 쓴다.
+    fn inside_v4() -> impl Strategy<Value = [u8; 4]> {
+        (0usize..INSIDE_V4.len(), any::<u32>()).prop_map(|(at, noise)| {
+            let ([a, b], bits) = INSIDE_V4[at];
+            let base = u32::from_be_bytes([a, b, 0, 0]);
+            let mask = u32::MAX << (32 - bits);
+            ((base & mask) | (noise & !mask)).to_be_bytes()
+        })
+    }
+
+    /// 안쪽의 IPv6: loopback · link-local(fe80::/10) · ULA(fc00::/7).
+    fn inside_v6() -> impl Strategy<Value = [u16; 8]> {
+        (0u8..3, any::<[u16; 8]>()).prop_map(|(kind, mut segments)| {
+            match kind {
+                0 => segments = [0, 0, 0, 0, 0, 0, 0, 1],
+                1 => segments[0] = 0xfe80 | (segments[0] & 0x003f),
+                _ => segments[0] = 0xfc00 | (segments[0] & 0x01ff),
+            }
+            segments
+        })
+    }
+
+    /// 공인 대역의 앞 바이트. 이 /8 안에는 남겨 둔 대역이 없다.
+    fn public_v4() -> impl Strategy<Value = [u8; 4]> {
+        let firsts: Vec<u8> = (1u8..=223)
+            .filter(|first| !matches!(first, 10 | 100 | 127 | 169 | 172 | 192 | 198 | 203))
+            .collect();
+        (proptest::sample::select(firsts), any::<[u8; 3]>())
+            .prop_map(|(first, [b, c, d])| [first, b, c, d])
+    }
+
+    fn allow() -> impl Strategy<Value = Allow> {
+        prop_oneof![Just(Allow::Public), Just(Allow::Development)]
+    }
+
+    proptest! {
+        #[test]
+        fn 어떤_사설_loopback_link_local_주소도_받지_않는다(v4 in inside_v4(), v6 in inside_v6()) {
+            prop_assert!(judge_address(Address::V4(v4), Allow::Public).is_err(), "{:?}", v4);
+            prop_assert!(judge_address(Address::V6(v6), Allow::Public).is_err(), "{:?}", v6);
+        }
+
+        #[test]
+        fn link_local_은_메타데이터_주소를_품어_개발용_레이어에서도_받지_않는다(
+            noise in any::<u16>(), segments in any::<[u16; 7]>()
+        ) {
+            let [c, d] = noise.to_be_bytes();
+            prop_assert!(judge_address(Address::V4([169, 254, c, d]), Allow::Development).is_err());
+            let mut v6 = [0xfe80 | (noise & 0x003f), 0, 0, 0, 0, 0, 0, 0];
+            v6[1..].copy_from_slice(&segments);
+            prop_assert!(judge_address(Address::V6(v6), Allow::Development).is_err());
+        }
+
+        #[test]
+        fn ipv4_로_사상된_ipv6_는_안의_주소가_무엇이든_받지_않는다(v4 in any::<[u8; 4]>(), allow in allow()) {
+            let [a, b, c, d] = v4;
+            let mapped = [0, 0, 0, 0, 0, 0xffff, u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])];
+            prop_assert!(judge_address(Address::V6(mapped), allow).is_err());
+        }
+
+        #[test]
+        fn 공인_대역의_주소는_받는다(v4 in public_v4()) {
+            prop_assert_eq!(judge_address(Address::V4(v4), Allow::Public), Ok(()));
+        }
+
+        #[test]
+        fn 풀어_나온_주소_가운데_하나라도_안쪽이면_받지_않는다(
+            outside in proptest::collection::vec(public_v4(), 0..5), inside in inside_v4(), at in 0usize..6
+        ) {
+            let mut addresses: Vec<Address> = outside.iter().copied().map(Address::V4).collect();
+            let at = at.min(addresses.len());
+            addresses.insert(at, Address::V4(inside));
+            let judged = judge_resolved(&addresses, Allow::Public);
+            prop_assert!(matches!(judged, Err(ResolveRefusal::Inside { .. })), "{:?}", judged);
+            addresses.remove(at);
+            let expected = if addresses.is_empty() { Err(ResolveRefusal::Empty) } else { Ok(()) };
+            prop_assert_eq!(judge_resolved(&addresses, Allow::Public), expected);
+        }
+
+        #[test]
+        fn 사용자_이름을_적은_주소는_어떤_호스트든_받지_않는다(
+            user in "[a-z0-9:]{0,12}", host in "[a-z0-9.]{1,20}", allow in allow()
+        ) {
+            let problems = judge_url(&format!("https://{user}@{host}/hook"), allow).unwrap_err();
+            prop_assert!(problems.contains(&UrlProblem::Credentials));
+        }
+    }
+}
+
+mod event {
+    use orbital_core::event::{GIVE_UP_AFTER, Retry, after_failure, rollout_notes};
+    use orbital_core::name::InstanceId;
+    use orbital_core::release::Change;
+    use orbital_core::rollout::{Event, Rollout};
+    use proptest::prelude::*;
+
+    const POOL: [&str; 3] = ["k3f9x2ab", "k3f9x2abc", "zzzzzzzz"];
+
+    fn id(text: &str) -> InstanceId {
+        InstanceId::parse(text).unwrap()
+    }
+
+    fn event(kind: u8, at: usize, pass: bool) -> Event {
+        let instance = id(POOL[at]);
+        match kind {
+            0 => Event::Applied { instance },
+            1 => Event::Previewed { instance },
+            2 => Event::Checked {
+                instance,
+                access_passed: pass,
+                conformance_passed: true,
+            },
+            3 => Event::Promoted {
+                instance,
+                change: Change::SecurityUpdate,
+            },
+            4 => Event::RolledBack { instance },
+            5 => Event::Resume,
+            _ => Event::Cancel,
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn 다시_보내는_때는_언제나_지금보다_뒤이고_처음_실패에서_하루를_넘지_않는다(
+            failures in 1u32..64, since in 0u64..1_000_000_000, elapsed in 0u64..GIVE_UP_AFTER
+        ) {
+            let now = since + elapsed;
+            match after_failure(failures, since, now) {
+                Retry::At(next) => {
+                    prop_assert!(next > now);
+                    prop_assert!(next <= since + GIVE_UP_AFTER);
+                }
+                Retry::GiveUp => prop_assert!(false, "하루 안에서 그만뒀습니다"),
+            }
+        }
+
+        #[test]
+        fn 처음_실패에서_하루가_지난_뒤의_실패는_언제나_그만둔다(
+            failures in 1u32..64, since in 0u64..1_000_000_000, late in 0u64..10_000_000
+        ) {
+            prop_assert_eq!(after_failure(failures, since, since + GIVE_UP_AFTER + late), Retry::GiveUp);
+        }
+
+        #[test]
+        fn rollout_의_사건이_어떤_순서로_와도_바뀐_인스턴스마다_하나_상태가_바뀌면_하나가_나온다(
+            raws in proptest::collection::vec((0u8..7, 0usize..3, any::<bool>()), 0..40)
+        ) {
+            let mut rollout = Rollout::new(
+                "todo".to_owned(),
+                "a".repeat(40),
+                Change::SecurityUpdate,
+                vec![vec![id(POOL[0]), id(POOL[1])], vec![id(POOL[2])]],
+            ).unwrap();
+            for (kind, at, pass) in raws {
+                let before = rollout.clone();
+                let after = before.step(&event(kind, at, pass)).unwrap_or_else(|_| before.clone());
+                let notes = rollout_notes("r1", &before, &after);
+                let moved = after.progress.iter().filter(|(instance, state)| before.progress.get(*instance) != Some(*state)).count();
+                let advanced = notes.iter().filter(|note| note.body.kind() == "rollout.advanced").count();
+                prop_assert_eq!(advanced, moved);
+                let status = notes.len() - advanced;
+                prop_assert_eq!(status, usize::from(before.status != after.status));
+                // 진행이 먼저이고 상태가 뒤다
+                if status == 1 {
+                    prop_assert_ne!(notes.last().map(|note| note.body.kind()), Some("rollout.advanced"));
+                }
+                rollout = after;
+            }
+        }
+    }
+}
+
+// ---- 목록의 쪽 ----
+
+mod listing {
+    use orbital_core::listing::Cursor;
+    use proptest::prelude::*;
+
+    /// 식별자의 글자. 경계가 자주 나오게 허락하는 글자 몇과 허락하지 않는 글자 몇만 쓴다.
+    fn allowed() -> impl Strategy<Value = char> {
+        proptest::sample::select(vec!['a', 'z', '0', '9', '_'])
+    }
+
+    /// 표식의 식별자 자리에 올 글자. 대부분 허락하는 글자이고, 가끔 허락하지 않는 글자(대문자 · 기호 · 빈칸 · 한글)가 섞인다.
+    fn id_char() -> impl Strategy<Value = char> {
+        prop_oneof![
+            8 => allowed(),
+            1 => proptest::sample::select(vec!['A', 'Z', '-', '.', ' ', '가', '/']),
+        ]
+    }
+
+    /// 표식의 때 자리에 올 글. 대부분 숫자이고, 가끔 숫자가 아닌 것이 섞인다.
+    fn at_text() -> impl Strategy<Value = String> {
+        prop_oneof![
+            4 => proptest::collection::vec(proptest::sample::select(vec!['0', '1', '9']), 0..5)
+                .prop_map(|chars| chars.into_iter().collect::<String>()),
+            1 => proptest::collection::vec(proptest::sample::select(vec!['1', '-', '+', 'x', ' ']), 0..4)
+                .prop_map(|chars| chars.into_iter().collect::<String>()),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn 어떤_표식이든_글로_적었다_읽으면_같다(
+            created_at in prop_oneof![Just(0_u64), Just(u64::MAX), any::<u64>()],
+            id in proptest::collection::vec(allowed(), 1..=64)
+        ) {
+            let cursor = Cursor { created_at, id: id.into_iter().collect() };
+            prop_assert_eq!(Cursor::parse(&cursor.text()), Some(cursor));
+        }
+
+        #[test]
+        fn 점이_없거나_때가_수가_아니거나_식별자에_없는_글자가_든_표식은_받지_않는다(
+            at in at_text(),
+            id in proptest::collection::vec(id_char(), 0..70)
+        ) {
+            let id: String = id.into_iter().collect();
+            let text = format!("{at}.{id}");
+            // 오라클: 표식의 규칙을 구현과 따로 적는다
+            let at_ok = !at.is_empty() && at.chars().all(|c| c.is_ascii_digit());
+            let id_ok = !id.is_empty() && id.chars().count() <= 64
+                && id.chars().all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'));
+            prop_assert_eq!(Cursor::parse(&text).is_some(), at_ok && id_ok, "{}", text);
+            // 점이 없는 글은 무엇이든 받지 않는다
+            let joined = format!("{at}{id}");
+            if !joined.contains('.') {
+                prop_assert_eq!(Cursor::parse(&joined), None);
+            }
+        }
+    }
+}
+
+// ---- 운영의 로그 ----
+
+mod fleet {
+    use orbital_core::fleet::{CLIPPED_MARK, LOG_LINE_MAX, clip_line};
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn 어떤_줄이든_자른_줄은_상한의_글자_수를_넘지_않고_원래_줄의_머리다(
+            pieces in proptest::collection::vec(proptest::sample::select(vec!["a", "가", "😀", " ", "\t"]), 0..2100)
+        ) {
+            let line: String = pieces.concat();
+            let (clipped, cut) = clip_line(&line);
+            let count = line.chars().count();
+            // 오라클: 글자 수로만 가른다
+            prop_assert_eq!(cut, count > LOG_LINE_MAX);
+            let body = clipped.strip_suffix(CLIPPED_MARK).filter(|_| cut).unwrap_or(&clipped);
+            prop_assert!(body.chars().count() <= LOG_LINE_MAX);
+            prop_assert!(line.starts_with(body));
+            if !cut {
+                prop_assert_eq!(&clipped, &line);
             }
         }
     }
