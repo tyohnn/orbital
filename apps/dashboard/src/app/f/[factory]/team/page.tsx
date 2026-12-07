@@ -20,7 +20,7 @@ export default async function TeamPage({ params }: { params: Promise<{ factory: 
     }
     const manage = canManageTeam(mine.role);
     return (
-        <Shell email={account.email} memberships={memberships} current={factory} page="team">
+        <Shell email={account.email} memberships={memberships} current={factory}>
             <h1 className="text-xl font-semibold">팀원</h1>
             <p className="mt-1 text-sm text-neutral-500">초대한 이메일로 Google 에 로그인하면 이 팩토리의 팀원이 돼요.</p>
             {manage && <InviteForm factoryId={factory} />}
