@@ -287,8 +287,11 @@ test("복사한 템플릿이 README 의 명령대로 설치되고 타입 검사�
     await shell(server, "npm", ["install", "--no-audit", "--no-fund"]);
     console.log(`잰 것: 복사와 npm install ${seconds(since)}초`);
     await shell(server, "npm", ["run", "typecheck"]);
+    // `npm test` 가 0 으로 끝나야 하고(아니면 shell 이 던진다), 테스트가 실제로 돌았어야 한다. 결과의 꼴은 Node 의 판과
+    // 출력이 터미널인지에 따라 TAP(`# fail 0`)이거나 spec(`ℹ fail 0`)이라 둘 다 읽는다
     const tested = await shell(server, "npm", ["test"]);
-    assert.match(tested, /# fail 0/);
+    assert.match(tested, /^(?:#|ℹ) fail 0$/m);
+    assert.match(tested, /^(?:#|ℹ) pass [1-9]\d*$/m);
     console.log(`잰 것: 타입 검사와 자기 테스트까지 ${seconds(since)}초`);
 });
 
